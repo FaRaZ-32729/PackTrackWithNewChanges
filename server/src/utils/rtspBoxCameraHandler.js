@@ -2,127 +2,81 @@ const { spawn } = require("child_process");
 const ffmpegPath = require("ffmpeg-static");
 const sharp = require("sharp");
 const jsQR = require("jsqr");
-const crypto = require("crypto");
-
-// const { writeApi, Point } = require("../config/influxWrite");
 const streamResponseHeaders = require("./streamResponseHeaders");
-const activeTruckSessions = require("./truckSessionStore");
-const bosScanModel = require("../models/boxScanModel");
-const { writeApi, Point } = require("../config/influxDB");
 
-const rtspBoxCameraHandler = (rtspUrl, venueId, req, res) => {
+const WIDTH = 640;
+const HEIGHT = 360;
+const FRAME_SIZE = WIDTH * HEIGHT * 3;
+
+const rtspBoxCameraHandler = (rtspUrl, req, res, venueId) => {
     streamResponseHeaders(res);
 
-    let frameBuffer = Buffer.alloc(0);
-    let latestFrame = null;
-    let processingQR = false;
-    let ffmpegProcess;
+    let buffer = Buffer.alloc(0);
+    let frameCount = 0;
+    let restarting = false;
 
-    const startFFmpeg = () => {
-        const ffmpegArgs = [
+    const start = () => {
+        const ffmpeg = spawn(ffmpegPath, [
             "-rtsp_transport", "tcp",
             "-i", rtspUrl,
-            "-f", "mjpeg",
-            "-vf", "scale=640:360",
-            "-q:v", "5",
+            "-vf", `scale=${WIDTH}:${HEIGHT}`,
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
             "pipe:1"
-        ];
+        ]);
 
-        ffmpegProcess = spawn(ffmpegPath, ffmpegArgs);
+        ffmpeg.stdout.on("data", async (chunk) => {
+            buffer = Buffer.concat([buffer, chunk]);
 
-        ffmpegProcess.stdout.on("data", (chunk) => {
-            frameBuffer = Buffer.concat([frameBuffer, chunk]);
+            while (buffer.length >= FRAME_SIZE) {
+                const frame = buffer.slice(0, FRAME_SIZE);
+                buffer = buffer.slice(FRAME_SIZE);
+                frameCount++;
 
-            const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
-            const end = frameBuffer.indexOf(Buffer.from([0xff, 0xd9]));
-
-            if (start !== -1 && end !== -1 && end > start) {
-                latestFrame = frameBuffer.slice(start, end + 2);
-                frameBuffer = frameBuffer.slice(end + 2);
-
-                res.write(`--frame\r\nContent-Type: image/jpeg\r\n\r\n`);
-                res.write(latestFrame);
-                res.write("\r\n");
-            }
-        });
-
-        // QR scan every 2 seconds
-        const qrInterval = setInterval(async () => {
-            if (!latestFrame || processingQR) return;
-
-            // ❗ Ignore scans if no active truck
-            if (!activeTruckSessions.has(venueId)) return;
-
-            processingQR = true;
-
-            try {
-                const { data, info } = await sharp(latestFrame)
-                    .raw()
-                    .ensureAlpha()
-                    .toBuffer({ resolveWithObject: true });
-
-                const qr = jsQR(
-                    new Uint8ClampedArray(data),
-                    info.width,
-                    info.height
-                );
-
-                if (!qr) return;
-
-                let payload;
-                try {
-                    payload = JSON.parse(qr.data);
-                } catch {
-                    return;
+                if (frameCount % 5 === 0) {
+                    try {
+                        const qr = jsQR(new Uint8ClampedArray(frame), WIDTH, HEIGHT);
+                        if (qr) console.log(`✅ [RTSP Camera ${venueId}] QR:`, qr.data);
+                    } catch { }
                 }
 
-                const { companyName, category, quantity } = payload;
-                if (!companyName || !category || !quantity) return;
+                try {
+                    const jpeg = await sharp(frame, {
+                        raw: { width: WIDTH, height: HEIGHT, channels: 3 }
+                    }).jpeg({ quality: 70 }).toBuffer();
 
-                // Deduplication
-                const qrHash = crypto
-                    .createHash("sha256")
-                    .update(qr.data)
-                    .digest("hex");
-
-                const exists = await bosScanModel.findOne({
-                    qrHash,
-                    scannedAt: { $gte: new Date(Date.now() - 5000) }
-                });
-
-                if (exists) return;
-
-                await bosScanModel.create({
-                    companyName,
-                    category,
-                    quantity,
-                    venueId,
-                    qrHash
-                });
-
-                writeApi.writePoint(
-                    new Point("box_count")
-                        .tag("source", "box_camera")
-                        .tag("venueId", venueId.toString())
-                        .intField("count", 1)
-                );
-
-                console.log("📦 Box scanned:", payload);
-
-            } catch (err) {
-                console.error("QR error:", err.message);
-            } finally {
-                processingQR = false;
+                    res.write(`--frame\r\nContent-Type: image/jpeg\r\n\r\n`);
+                    res.write(jpeg);
+                    res.write("\r\n");
+                } catch { }
             }
-        }, 2000);
-
-        req.on("close", () => {
-            clearInterval(qrInterval);
-            ffmpegProcess.kill("SIGINT");
         });
+
+        ffmpeg.stderr.on("data", d => console.error(`FFmpeg [RTSP Camera]:`, d.toString()));
+
+        ffmpeg.on("close", restart);
+
+        if (req && typeof req.on === "function") {
+            req.on("close", () => {
+                restarting = true;
+                ffmpeg.kill("SIGINT");
+            });
+        }
     };
 
-    startFFmpeg();
+    const restart = () => {
+        if (restarting || res.writableEnded) return;
+        restarting = true;
+        setTimeout(() => {
+            restarting = false;
+            buffer = Buffer.alloc(0);
+            frameCount = 0;
+            start();
+        }, 2000);
+    };
+
+    start();
 };
 
-module.exports = rtspBoxCameraHandler;
+
+module.exports = rtspBoxCameraHandler

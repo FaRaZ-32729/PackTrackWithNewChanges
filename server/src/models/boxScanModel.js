@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 
 const boxScanSchema = new mongoose.Schema({
-    companyName: String,
+    company: String,
     category: String,
     quantity: Number,
     venueId: {
@@ -16,6 +16,6 @@ const boxScanSchema = new mongoose.Schema({
 
 
 
-const bosScanModel = mongoose.model("BoxScan", boxScanSchema);
+const boxScanModel = mongoose.model("scanedboxes", boxScanSchema);
 
-module.exports = bosScanModel;
+module.exports = boxScanModel;

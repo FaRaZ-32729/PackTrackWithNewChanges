@@ -1,116 +1,104 @@
 const { spawn } = require("child_process");
 const ffmpegPath = require("ffmpeg-static");
-const sharp = require("sharp");
 const jsQR = require("jsqr");
 const streamResponseHeaders = require("./streamResponseHeaders");
 const qrDataModel = require("../models/qrDataModel");
 
-const httpStreamHandler = (rtspUrl, res, req) => {
+module.exports = function cameraStreamHandler(cameraUrl, res, req) {
     streamResponseHeaders(res);
 
-    let restarting = false;
-    let frameBuffer = Buffer.alloc(0);
+    const WIDTH = 640;
+    const HEIGHT = 360;
+    const FRAME_SIZE = WIDTH * HEIGHT * 3; // rgb24
+
+    let buffer = Buffer.alloc(0);
     let frameCount = 0;
+    let lastQR = "";
+    let lastTime = 0;
+    let restarting = false;
 
-    const startFFmpeg = () => {
-        console.log("Starting IP camera stream:", rtspUrl);
+    function startFFmpeg() {
+        console.log("🎥 Starting camera:", cameraUrl);
 
-        const ffmpegArgs = [
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "2",
-            "-i", rtspUrl,
-            "-f", "mjpeg",
-            "-q:v", "5",
-            "-vf", "scale=640:360",
-            "pipe:1",
-        ];
-
-        const ffmpeg = spawn(ffmpegPath, ffmpegArgs, {
-            stdio: ["ignore", "pipe", "pipe"],
+        const ffmpeg = spawn(ffmpegPath, [
+            "-rtsp_transport", "tcp",
+            "-i", cameraUrl,
+            "-vf", `scale=${WIDTH}:${HEIGHT}`,
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "pipe:1"
+        ], {
+            stdio: ["ignore", "pipe", "pipe"]
         });
 
-        if (!ffmpeg || !ffmpeg.stdout) {
-            console.error("Failed to spawn FFmpeg process.");
-            return;
-        }
+        ffmpeg.stdout.on("data", async chunk => {
+            buffer = Buffer.concat([buffer, chunk]);
 
-        ffmpeg.stdout.on("data", async (chunk) => {
-            frameBuffer = Buffer.concat([frameBuffer, chunk]);
-
-            const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
-            const end = frameBuffer.indexOf(Buffer.from([0xff, 0xd9]));
-
-            if (start !== -1 && end !== -1 && end > start) {
-                const frame = frameBuffer.slice(start, end + 2);
-                frameBuffer = frameBuffer.slice(end + 2);
+            while (buffer.length >= FRAME_SIZE) {
+                const frame = buffer.slice(0, FRAME_SIZE);
+                buffer = buffer.slice(FRAME_SIZE);
                 frameCount++;
 
-                // Decode QR every 5th frame
-                if (frameCount % 5 === 0 && frame.length > 0) {
+                // 🔍 Scan every 3rd frame
+                if (frameCount % 3 === 0) {
                     try {
-                        // Convert MJPEG frame to raw RGBA using sharp
-                        const { data, info } = await sharp(frame)
-                            .raw()
-                            .ensureAlpha()
-                            .toBuffer({ resolveWithObject: true });
+                        const qr = jsQR(
+                            new Uint8ClampedArray(frame),
+                            WIDTH,
+                            HEIGHT
+                        );
 
-                        const code = jsQR(new Uint8ClampedArray(data), info.width, info.height);
-                        if (code) {
-                            console.log("QR Detected Successfully:", code.data);
-                            try {
-                                const parsedData = JSON.parse(code.data)
-                                await qrDataModel.create(parsedData);
-                                console.log("data inserted into database");
-                            } catch (error) {
-                                console.error("Invalid QR JSON:", code.data);
+                        if (qr) {
+                            const now = Date.now();
+                            if (qr.data !== lastQR || now - lastTime > 2000) {
+                                lastQR = qr.data;
+                                lastTime = now;
+
+                                console.log("✅ QR DETECTED:", qr.data);
+                                await qrDataModel.create({ raw: qr.data });
                             }
-
                         }
-                    } catch (err) {
-                        console.error("QR decode error:", err.message);
+                    } catch (e) {
+                        console.error("QR error:", e.message);
                     }
                 }
 
-                // Stream frame to client
-                try {
-                    res.write(`--frame\r\n`);
-                    res.write("Content-Type: image/jpeg\r\n\r\n");
-                    res.write(frame);
-                    res.write("\r\n");
-                } catch (err) {
-                    console.error("Error sending frame:", err.message);
-                }
+                // 📡 STREAM TO BROWSER (MJPEG ENCODE ON THE FLY)
+                res.write(`--frame\r\n`);
+                res.write("Content-Type: image/jpeg\r\n\r\n");
+
+                const jpeg = await require("sharp")(frame, {
+                    raw: { width: WIDTH, height: HEIGHT, channels: 3 }
+                }).jpeg({ quality: 70 }).toBuffer();
+
+                res.write(jpeg);
+                res.write("\r\n");
             }
         });
 
-        ffmpeg.stderr.on("data", (data) => {
-            const msg = data.toString();
-            if (msg.toLowerCase().includes("error")) console.error("FFmpeg:", msg.trim());
+        ffmpeg.stderr.on("data", d => {
+            const msg = d.toString();
+            if (msg.includes("error")) console.error("FFmpeg:", msg);
         });
 
-        ffmpeg.on("close", () => restartStream());
+        ffmpeg.on("close", () => restart());
 
-        if (req && req.on) {
-            req.on("close", () => {
-                restarting = true;
-                ffmpeg.kill("SIGINT");
-            });
-        }
+        req?.on("close", () => {
+            restarting = true;
+            ffmpeg.kill("SIGINT");
+        });
 
-        const restartStream = () => {
+        function restart() {
             if (!restarting && !res.writableEnded) {
                 restarting = true;
-                console.log("Restarting FFmpeg in 2s...");
+                console.log("♻ Restarting FFmpeg...");
                 setTimeout(() => {
                     restarting = false;
                     startFFmpeg();
                 }, 2000);
             }
-        };
-    };
+        }
+    }
 
     startFFmpeg();
 };
-
-module.exports = httpStreamHandler;

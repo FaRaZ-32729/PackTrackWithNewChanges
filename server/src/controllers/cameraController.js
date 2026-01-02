@@ -1,6 +1,8 @@
 const cameraModel = require("../models/cameraModel");
 const venueModel = require("../models/venueModel");
 const httpStreamHandler = require("../utils/httpStreamHandler");
+const ipBoxCameraHandler = require("../utils/ipBoxCameraHandler");
+const universalCameraHandler = require("../utils/rtspBoxCameraHandler");
 const rtspBoxCameraHandler = require("../utils/rtspBoxCameraHandler");
 const rtspNumberPlateHandler = require("../utils/rtspNumberPlateHandler");
 const rtspStreamHandler = require("../utils/rtspStreamHandler");
@@ -152,6 +154,51 @@ const deleteCamera = async (req, res) => {
 };
 
 
+// const streamCamera = async (req, res) => {
+//     try {
+//         const { id } = req.params;
+
+//         const camera = await cameraModel.findById(id);
+//         if (!camera) {
+//             return res.status(404).json({ message: "Camera not found" });
+//         }
+
+//         const { rtspUrl, type, venueId, name, _id } = camera;
+
+//         console.log(
+//             `🎥 Streaming ${type} camera: ${name} (${_id}) for venue ${venueId}`
+//         );
+
+//         // RTSP Streams (Production Logic)
+//         // if (type === "box") {
+//         //     return rtspBoxCameraHandler(rtspUrl, venueId, req, res);
+//         // }
+//         if (type === "box") {
+//             // options: testMode can be true for local debug or CI tests
+//             return universalCameraHandler(rtspUrl, venueId, req, res);
+//         }
+
+//         if (type === "number plate") {
+//             return rtspNumberPlateHandler(rtspUrl, venueId, req, res);
+//         }
+
+//         return res.status(400).json({
+//             message: "Unsupported camera type"
+//         });
+
+//     } catch (err) {
+//         console.error("Error streaming camera:", err);
+
+//         if (!res.headersSent) {
+//             res.status(500).json({
+//                 message: "Server error",
+//                 error: err.message
+//             });
+//         }
+//     }
+// };
+
+
 const streamCamera = async (req, res) => {
     try {
         const { id } = req.params;
@@ -163,39 +210,76 @@ const streamCamera = async (req, res) => {
 
         const { rtspUrl, type, venueId, name, _id } = camera;
 
-        console.log(
-            `🎥 Streaming ${type} camera: ${name} (${_id}) for venue ${venueId}`
-        );
+        console.log(`🎥 Streaming ${type} camera: ${name} (${_id}) for venue ${venueId}`);
 
-        // HTTP streams (fallback / preview)
-        if (rtspUrl.startsWith("http")) {
-            return httpStreamHandler(rtspUrl, res, req);
-        }
-
-        // RTSP Streams (Production Logic)
+        // Determine if box camera is RTSP or HTTP
         if (type === "box") {
-            return rtspBoxCameraHandler(rtspUrl, venueId, req, res);
+            if (rtspUrl.startsWith("http://") || rtspUrl.startsWith("https://")) {
+                return ipBoxCameraHandler(rtspUrl, req, res, venueId);
+            } else if (rtspUrl.startsWith("rtsp://")) {
+                return rtspBoxCameraHandler(rtspUrl, req, res, venueId);
+            } else {
+                return res.status(400).json({ message: "Unsupported camera URL" });
+            }
         }
 
+        // Number plate camera (assume always RTSP)
         if (type === "number plate") {
-            return rtspNumberPlateHandler(rtspUrl, venueId, req, res);
+            return rtspNumberPlateHandler(rtspUrl, req, res, venueId);
         }
 
-        return res.status(400).json({
-            message: "Unsupported camera type"
-        });
+        return res.status(400).json({ message: "Unsupported camera type" });
 
     } catch (err) {
-        console.error("❌ Error streaming camera:", err);
-
+        console.error("Error streaming camera:", err);
         if (!res.headersSent) {
-            res.status(500).json({
-                message: "Server error",
-                error: err.message
-            });
+            res.status(500).json({ message: "Server error", error: err.message });
         }
     }
 };
+
+// const streamCamera = async (req, res) => {
+//     try {
+//         const { id } = req.params;
+
+//         const camera = await cameraModel.findById(id);
+//         if (!camera) {
+//             return res.status(404).json({ message: "Camera not found" });
+//         }
+
+//         const { rtspUrl, type, venueId, name, _id } = camera;
+
+//         console.log(
+//             `🎥 Streaming ${type} camera: ${name} (${_id}) for venue ${venueId}`
+//         );
+
+//         // RTSP Streams (Production Logic)
+//         if (type === "box") {
+//             return rtspBoxCameraHandler(rtspUrl, venueId, req, res);
+//         }
+
+//         if (type === "number plate") {
+//             return rtspNumberPlateHandler(rtspUrl, venueId, req, res);
+//         }
+
+//         return res.status(400).json({
+//             message: "Unsupported camera type"
+//         });
+
+//     } catch (err) {
+//         console.error("Error streaming camera:", err);
+
+//         if (!res.headersSent) {
+//             res.status(500).json({
+//                 message: "Server error",
+//                 error: err.message
+//             });
+//         }
+//     }
+// };
+
+
+
 
 // const streamCamera = async (req, res) => {
 //     try {

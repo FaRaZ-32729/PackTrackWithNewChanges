@@ -67,9 +67,9 @@ const qrDataModel = require("../models/qrDataModel");
 //     startFFmpeg();
 // };
 
+
+
 // new rtsp stream with qr code detector not checked yet 
-
-
 const rtspStreamHandler = (rtspUrl, res, req) => {
     streamResponseHeaders(res);
 

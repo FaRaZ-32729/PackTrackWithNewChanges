@@ -110,7 +110,7 @@ const deleteOrganization = async (req, res) => {
     try {
         const { id } = req.params;
 
-        const organization = await organizationModel.findByIdAndDelete(id);
+        const organization = await organizationModel.findByIdAndDelete(id); 
         if (!organization)
             return res.status(404).json({ message: "Organization not found" });
 
